@@ -14,7 +14,7 @@ use embedded_text::{
     style::{HeightMode, TextBoxStyleBuilder},
 };
 
-const THRESHOLD_CHARGE_PUMP_VOLTS: f64 = 12.0;
+const THRESHOLD_CHARGE_PUMP_VOLTS: f64 = 14.5;
 const THRESHOLD_MAX_DELTA_CURRENT_MA: f64 = 0.1;
 const THRESHOLD_MAX_LEAKAGE_MA: f64 = 0.03;
 

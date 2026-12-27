@@ -39,7 +39,7 @@ use crate::{
         dialog::Dialog, menu::Menu, run_view::RunView, self_test_results::SelfTestResults,
         settings::Settings,
     },
-    output_handler::{OutputHandler, RunParams},
+    output_handler::{OutputHandler, RunAbortReason, RunParams},
     safety::USB_CONNECTED,
     settings::{MAX_CURRENT_UA, RAMP_TIME_MS, TARGET_LYE_LU},
 };
@@ -53,6 +53,7 @@ type MyDisplay<'a> = Ssd1306Async<
 pub struct App<'a> {
     battery_reading: Option<BatteryReading>,
     current_view: View,
+    completion_flash_until: Option<Instant>,
     display: MyDisplay<'a>,
     btn_ok: Button<'a>,
 }
@@ -114,12 +115,14 @@ impl<'a> App<'a> {
         Self {
             battery_reading: None,
             current_view: View::main_menu(),
+            completion_flash_until: None,
             display,
             btn_ok: Button::new(btn_ok),
         }
     }
 
     pub async fn set_awake(&mut self, awake: bool) {
+        self.completion_flash_until = None;
         if awake {
             self.btn_ok.discard_pending_press();
             self.battery_reading = None;
@@ -142,6 +145,29 @@ impl<'a> App<'a> {
         if self.btn_ok.clicked() {
             self.click().await;
         }
+
+        if matches!(self.current_view, View::Run(_))
+            && let Some(reason) = OutputHandler::run_aborted()
+        {
+            self.current_view = match reason {
+                RunAbortReason::LowBattery => View::low_battery_error(),
+                RunAbortReason::Stopped => View::main_menu(),
+            };
+            self.completion_flash_until = None;
+        }
+
+        if OutputHandler::take_treatment_completed() && matches!(self.current_view, View::Run(_)) {
+            self.display.clear(BinaryColor::On).unwrap();
+            self.display.flush().await.unwrap();
+            self.completion_flash_until = Some(Instant::now() + Duration::from_millis(800));
+        }
+        if self
+            .completion_flash_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        self.completion_flash_until = None;
 
         let character_style = MonoTextStyle::new(&FONT_8X13, BinaryColor::On);
         let textbox_style = TextBoxStyleBuilder::new()
@@ -177,7 +203,6 @@ impl<'a> App<'a> {
                         BUZZER_COMMAND_CHANNEL.send(BuzzerCommand::ERROR).await;
                         self.current_view = View::usb_connected_error();
                     } else {
-                        BUZZER_COMMAND_CHANNEL.send(BuzzerCommand::OK).await;
                         self.current_view = View::Run(RunView::new());
                         OutputHandler::run(RunParams {
                             lye_units: TARGET_LYE_LU.load(Ordering::Relaxed) as f64,
@@ -299,6 +324,11 @@ impl View {
             "Cannot start when USB is connected! This is for safety.",
         ))
     }
+    fn low_battery_error() -> Self {
+        Self::MainMenuError(Dialog::new(
+            "Battery must be at least 3.40 V for treatment.",
+        ))
+    }
     fn self_test_preamble() -> Self {
         Self::SelfTestPreamble(Dialog::new(
             "Disconnect the probe from the body of the device, then press OK\nFor accurate results, run while charging",
@@ -345,14 +375,7 @@ impl View {
                 results.render(display);
                 Some("Self-test".try_into().unwrap())
             }
-            Self::Run(run_view) => {
-                if OutputHandler::run_aborted() {
-                    *self = Self::main_menu();
-                    Some("Main menu".try_into().unwrap())
-                } else {
-                    Some(run_view.render(display).await)
-                }
-            }
+            Self::Run(run_view) => Some(run_view.render(display).await),
             Self::SettingsMenu(menu) => {
                 menu.render(display);
                 Some("Settings".try_into().unwrap())

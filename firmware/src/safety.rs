@@ -6,6 +6,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub static USB_CONNECTED: AtomicBool = AtomicBool::new(true);
 pub static CHARGE_ONLY: AtomicBool = AtomicBool::new(false);
 
+pub fn treatment_allowed(battery_voltage: f64) -> bool {
+    (3.40..=5.0).contains(&battery_voltage)
+}
+
 pub fn update_charge_only(usb_connected: bool, switched_battery_voltage: f64) -> bool {
     // BATT_SENSE is downstream of the switch. With USB attached the MCU
     // stays powered, even when that battery rail has dropped near zero.

@@ -22,7 +22,7 @@ use crate::{
     current_dac::{CurrentDac, MAX_CURRENT_MA},
     gui::self_test_results::{SelfTestResults, SweepPoint},
     meter::Meter,
-    safety::{CHARGE_ONLY, USB_CONNECTED, update_charge_only},
+    safety::{CHARGE_ONLY, USB_CONNECTED, treatment_allowed, update_charge_only},
 };
 
 static OUTPUT_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, OutputCommand, 1> = Channel::new();
@@ -31,7 +31,8 @@ static SELF_TEST_RESULT_CHANNEL: Signal<CriticalSectionRawMutex, Option<SelfTest
     Signal::new();
 static BATTERY_VOLTAGE_CHANNEL: Signal<CriticalSectionRawMutex, f64> = Signal::new();
 static RUN_STATUS_CHANNEL: Signal<CriticalSectionRawMutex, RunStatus> = Signal::new();
-static RUN_ABORTED_CHANNEL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static RUN_ABORTED_CHANNEL: Signal<CriticalSectionRawMutex, RunAbortReason> = Signal::new();
+static TREATMENT_COMPLETED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 const MAX_RUN_TIME: Duration = Duration::from_secs(120);
 const CURRENT_FAULT_MARGIN_MA: f64 = 0.25;
@@ -39,6 +40,11 @@ const CURRENT_FAULT_MARGIN_MA: f64 = 0.25;
 enum OutputCommand {
     SelfTest,
     Run(RunParams),
+}
+
+pub enum RunAbortReason {
+    LowBattery,
+    Stopped,
 }
 
 pub struct RunParams {
@@ -108,7 +114,18 @@ impl<'a> OutputHandler<'a> {
                     self.shutdown();
                     SELF_TEST_RESULT_CHANNEL.signal(results);
                 }
-                Ok(OutputCommand::Run(params)) => self.run_inner(params).await,
+                Ok(OutputCommand::Run(params)) => {
+                    let result = self.run_inner(params).await;
+                    self.shutdown();
+                    let reason = match result {
+                        Ok(()) => RunAbortReason::Stopped,
+                        Err(reason) => {
+                            let _ = BUZZER_COMMAND_CHANNEL.try_send(BuzzerCommand::ERROR);
+                            reason
+                        }
+                    };
+                    RUN_ABORTED_CHANNEL.signal(reason);
+                }
                 Err(TimeoutError) => {
                     self.sample_power();
                 }
@@ -127,10 +144,25 @@ impl<'a> OutputHandler<'a> {
         USB_CONNECTED.load(Ordering::Relaxed) || CHARGE_ONLY.load(Ordering::Relaxed)
     }
 
-    fn sample_power(&mut self) -> bool {
+    fn read_battery_voltage(&mut self) -> f64 {
         let voltage = self.meter.battery_voltage();
         BATTERY_VOLTAGE_CHANNEL.signal(voltage);
+        voltage
+    }
+
+    fn sample_power(&mut self) -> bool {
+        let voltage = self.read_battery_voltage();
         update_charge_only(USB_CONNECTED.load(Ordering::Relaxed), voltage)
+    }
+
+    fn check_treatment_battery(&mut self) -> Result<(), RunAbortReason> {
+        let voltage = self.read_battery_voltage();
+        if treatment_allowed(voltage) {
+            Ok(())
+        } else {
+            defmt::warn!("Battery voltage outside treatment range: {} V", voltage);
+            Err(RunAbortReason::LowBattery)
+        }
     }
 
     async fn self_test_inner(&mut self) -> Option<SelfTestResults> {
@@ -183,8 +215,10 @@ impl<'a> OutputHandler<'a> {
         Some(SelfTestResults::new(voltage, sweep))
     }
 
-    async fn run_inner(&mut self, params: RunParams) {
+    async fn run_inner(&mut self, params: RunParams) -> Result<(), RunAbortReason> {
         self.shutdown();
+        self.check_treatment_battery()?;
+        let _ = BUZZER_COMMAND_CHANNEL.try_send(BuzzerCommand::OK);
         // Triugger held when start selected cannot accidentally start treatment for safety
         while self.foot_pedal.is_low() && !self.stop_requested() {
             self.watchdog.pet();
@@ -196,7 +230,7 @@ impl<'a> OutputHandler<'a> {
             if self.foot_pedal.is_low() {
                 Timer::after_millis(15).await;
                 if self.foot_pedal.is_low() && !self.stop_requested() {
-                    self.run_once_inner(&params).await;
+                    self.run_once_inner(&params).await?;
                 }
                 while self.foot_pedal.is_low() && !self.stop_requested() {
                     self.watchdog.pet();
@@ -206,24 +240,25 @@ impl<'a> OutputHandler<'a> {
             Timer::after_millis(2).await;
         }
 
-        self.shutdown();
-        RUN_ABORTED_CHANNEL.signal(());
+        Ok(())
     }
 
     fn stop_requested(&self) -> bool {
         self.inhibited() || ABORT_REQUESTED.load(Ordering::Relaxed)
     }
 
-    async fn run_once_inner(&mut self, params: &RunParams) {
+    async fn run_once_inner(&mut self, params: &RunParams) -> Result<(), RunAbortReason> {
         self.current_dac.disable();
+        self.check_treatment_battery()?;
         self.charge_pump.enable();
         self.watchdog.pet();
         Timer::after_millis(100).await;
         self.watchdog.pet();
         if self.stop_requested() || self.foot_pedal.is_high() {
             self.shutdown();
-            return;
+            return Ok(());
         }
+        self.check_treatment_battery()?;
         let _ = BUZZER_COMMAND_CHANNEL.try_send(BuzzerCommand::OK);
 
         let ramp_area = params.ramp_time_ms as f64 * params.max_current_ma / 2.0 / 100.0;
@@ -234,6 +269,7 @@ impl<'a> OutputHandler<'a> {
         let mut commanded_current = 0.0;
         let start = Instant::now();
         let mut last = start;
+        let mut next_battery_check = start + Duration::from_millis(100);
 
         while total_lye < params.lye_units && self.foot_pedal.is_low() {
             self.watchdog.pet();
@@ -244,6 +280,12 @@ impl<'a> OutputHandler<'a> {
                 defmt::error!("maximum treatment duration exceeded");
                 ABORT_REQUESTED.store(true, Ordering::Relaxed);
                 break;
+            }
+
+            let now = Instant::now();
+            if now >= next_battery_check {
+                self.check_treatment_battery()?;
+                next_battery_check = now + Duration::from_millis(100);
             }
 
             let measured = self.meter.measure_current_ma();
@@ -297,14 +339,20 @@ impl<'a> OutputHandler<'a> {
         }
 
         self.shutdown();
+        if total_lye >= params.lye_units && !self.stop_requested() {
+            TREATMENT_COMPLETED.signal(());
+        }
         let _ = BUZZER_COMMAND_CHANNEL.try_send(BuzzerCommand::OK);
         Timer::after_millis(15).await;
+        Ok(())
     }
 
     pub async fn self_test() {
         OUTPUT_COMMAND_CHANNEL.send(OutputCommand::SelfTest).await;
     }
     pub async fn run(params: RunParams) {
+        RUN_ABORTED_CHANNEL.reset();
+        TREATMENT_COMPLETED.reset();
         ABORT_REQUESTED.store(false, Ordering::Relaxed);
         OUTPUT_COMMAND_CHANNEL
             .send(OutputCommand::Run(params))
@@ -319,8 +367,11 @@ impl<'a> OutputHandler<'a> {
     pub fn try_get_run_status() -> Option<RunStatus> {
         RUN_STATUS_CHANNEL.try_take()
     }
-    pub fn run_aborted() -> bool {
-        RUN_ABORTED_CHANNEL.try_take().is_some()
+    pub fn run_aborted() -> Option<RunAbortReason> {
+        RUN_ABORTED_CHANNEL.try_take()
+    }
+    pub fn take_treatment_completed() -> bool {
+        TREATMENT_COMPLETED.try_take().is_some()
     }
     pub async fn self_test_results() -> Option<SelfTestResults> {
         SELF_TEST_RESULT_CHANNEL.wait().await
