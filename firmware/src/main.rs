@@ -129,6 +129,8 @@ async fn main(spawner: Spawner) {
     config.rcc.sys = embassy_stm32::rcc::Sysclk::PLL1_R;
     let p = embassy_stm32::init(config);
 
+    // Hold the regulator command low before the first await.
+    let dac = CurrentDac::new(p.DAC1, p.PA4);
     let store = SettingsStore::new(Flash::new_blocking(p.FLASH)).await;
     spawner.spawn(store_handler(store)).unwrap();
 
@@ -145,7 +147,6 @@ async fn main(spawner: Spawner) {
         .unwrap();
 
     let meter = Meter::new(p.ADC1, p.PA0, p.PB1, p.PA5, p.PB12);
-    let dac = CurrentDac::new(p.DAC1, p.PA4);
     let pump = ChargePump::new(p.TIM15, p.PC1, p.PC2);
     spawner
         .spawn(output_task(OutputHandler::new(
