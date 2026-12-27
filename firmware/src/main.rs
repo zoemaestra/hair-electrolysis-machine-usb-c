@@ -2,7 +2,6 @@
 #![no_main]
 
 mod app;
-mod boot_options;
 mod button;
 mod buzzer;
 mod charge_pump;
@@ -136,13 +135,6 @@ async fn main(spawner: Spawner) {
     let dac = CurrentDac::new(p.DAC1, p.PA4);
 
     let usb_input = Input::new(p.PC8, Pull::None);
-    if let Err(reason) = boot_options::enable_boot_pin(&usb_input).await {
-        defmt::error!("BOOT0 provisioning failed: {=str}", reason);
-        loop {
-            cortex_m::asm::wfi();
-        }
-    }
-
     let mut meter = Meter::new(p.ADC1, p.PA0, p.PB1, p.PA5, p.PB12);
     // Let the USB and battery sense dividers settle before lighting the OLED.
     Timer::after_millis(25).await;
