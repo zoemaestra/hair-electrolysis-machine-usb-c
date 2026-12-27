@@ -2,6 +2,7 @@
 #![no_main]
 
 mod app;
+mod boot_options;
 mod button;
 mod buzzer;
 mod charge_pump;
@@ -131,6 +132,15 @@ async fn main(spawner: Spawner) {
 
     // Hold the regulator command low before the first await.
     let dac = CurrentDac::new(p.DAC1, p.PA4);
+
+    let usb_input = Input::new(p.PC8, Pull::None);
+    if let Err(reason) = boot_options::enable_boot_pin(&usb_input).await {
+        defmt::error!("BOOT0 provisioning failed: {=str}", reason);
+        loop {
+            cortex_m::asm::wfi();
+        }
+    }
+
     let store = SettingsStore::new(Flash::new_blocking(p.FLASH)).await;
     spawner.spawn(store_handler(store)).unwrap();
 
@@ -142,9 +152,7 @@ async fn main(spawner: Spawner) {
         .spawn(buzzer_handler(Buzzer::new(p.TIM1, p.PC11)))
         .unwrap();
 
-    spawner
-        .spawn(usb_monitor(Input::new(p.PC8, Pull::None)))
-        .unwrap();
+    spawner.spawn(usb_monitor(usb_input)).unwrap();
 
     let meter = Meter::new(p.ADC1, p.PA0, p.PB1, p.PA5, p.PB12);
     let pump = ChargePump::new(p.TIM15, p.PC1, p.PC2);
