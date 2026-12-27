@@ -33,7 +33,7 @@ use embassy_time::Timer;
 use meter::Meter;
 use output_handler::OutputHandler;
 use portable_atomic::AtomicI32;
-use safety::USB_CONNECTED;
+use safety::{CHARGE_ONLY, USB_CONNECTED, update_charge_only};
 use settings::SettingsStore;
 
 use defmt_rtt as _;
@@ -67,7 +67,9 @@ async fn encoder(
         steps += STEP[((previous << 2) | current) as usize];
         previous = current;
 
-        if steps <= -2 {
+        if CHARGE_ONLY.load(Ordering::Relaxed) {
+            steps = 0;
+        } else if steps <= -2 {
             ENCODER_DELTA.fetch_add(1, Ordering::Relaxed);
             steps = 0;
         } else if steps >= 2 {
@@ -141,6 +143,11 @@ async fn main(spawner: Spawner) {
         }
     }
 
+    let mut meter = Meter::new(p.ADC1, p.PA0, p.PB1, p.PA5, p.PB12);
+    // Let the USB and battery sense dividers settle before lighting the OLED.
+    Timer::after_millis(25).await;
+    let mut charge_only = update_charge_only(usb_input.is_high(), meter.battery_voltage());
+
     let store = SettingsStore::new(Flash::new_blocking(p.FLASH)).await;
     spawner.spawn(store_handler(store)).unwrap();
 
@@ -154,7 +161,6 @@ async fn main(spawner: Spawner) {
 
     spawner.spawn(usb_monitor(usb_input)).unwrap();
 
-    let meter = Meter::new(p.ADC1, p.PA0, p.PB1, p.PA5, p.PB12);
     let pump = ChargePump::new(p.TIM15, p.PC1, p.PC2);
     spawner
         .spawn(output_task(OutputHandler::new(
@@ -167,12 +173,20 @@ async fn main(spawner: Spawner) {
     let display_i2c = I2c::new(
         p.I2C2, p.PB10, p.PB11, p.DMA1_CH1, p.DMA1_CH2, Irqs, i2c_config,
     );
-    let mut app = App::new(display_i2c, p.PD4).await;
+    let mut app = App::new(display_i2c, p.PD4);
+    app.set_awake(!charge_only).await;
 
     loop {
-        app.scroll(ENCODER_DELTA.swap(0, Ordering::Relaxed)).await;
-        app.render().await;
-        Timer::after_millis(5).await;
+        let next = CHARGE_ONLY.load(Ordering::Relaxed);
+        let delta = ENCODER_DELTA.swap(0, Ordering::Relaxed);
+        if next != charge_only {
+            charge_only = next;
+            app.set_awake(!charge_only).await;
+        } else if !charge_only {
+            app.scroll(delta).await;
+            app.render().await;
+        }
+        Timer::after_millis(if charge_only { 25 } else { 5 }).await;
     }
 }
 

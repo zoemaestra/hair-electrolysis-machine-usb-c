@@ -1,4 +1,4 @@
-use core::sync::atomic::Ordering;
+use core::{fmt::Write, sync::atomic::Ordering};
 
 use arrayvec::ArrayString;
 use embassy_stm32::{
@@ -7,20 +7,24 @@ use embassy_stm32::{
     i2c::{I2c, Master},
     mode::Async,
 };
+use embassy_time::{Duration, Instant};
 use embedded_graphics::{
     Drawable,
-    image::Image,
-    mono_font::{MonoTextStyle, ascii::FONT_8X13},
+    mono_font::{
+        MonoTextStyle,
+        ascii::{FONT_6X10, FONT_8X13},
+    },
     pixelcolor::BinaryColor,
     prelude::{DrawTarget, Point, Size},
     primitives::Rectangle,
+    text::{Alignment, Baseline, Text, TextStyleBuilder},
 };
-use embedded_icon::{NewIcon, icons::iconoir::size18px};
 use embedded_text::{
     TextBox,
     alignment::HorizontalAlignment,
     style::{HeightMode, TextBoxStyleBuilder},
 };
+use num_traits::float::FloatCore;
 use ssd1306::{
     I2CDisplayInterface, Ssd1306Async,
     mode::{BufferedGraphicsModeAsync, DisplayConfigAsync},
@@ -46,37 +50,84 @@ type MyDisplay<'a> = Ssd1306Async<
     BufferedGraphicsModeAsync<DisplaySize128x64>,
 >;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BatteryLevel {
-    Full,
-    Half,
-    Empty,
-}
-
 pub struct App<'a> {
-    battery_voltage: f64,
-    battery_level: BatteryLevel,
+    battery_reading: Option<BatteryReading>,
     current_view: View,
     display: MyDisplay<'a>,
     btn_ok: Button<'a>,
 }
 
+struct BatteryReading {
+    voltage: f64,
+    percent: u8,
+    shown_at: Instant,
+}
+
+impl BatteryReading {
+    fn update(reading: &mut Option<Self>, sample: f64, now: Instant) {
+        // The switched battery rail can briefly read near zero as it turns off.
+        if sample < 2.0 {
+            return;
+        }
+
+        // Update the average on each sample (about every 100 ms while idle).
+        let voltage = reading
+            .as_ref()
+            .map_or(sample, |previous| previous.voltage * 0.95 + sample * 0.05);
+        const EMPTY_VOLTS: f64 = 3.3;
+        const FULL_VOLTS: f64 = 4.2;
+        let fraction = (voltage - EMPTY_VOLTS) / (FULL_VOLTS - EMPTY_VOLTS);
+        let estimate = fraction.clamp(0.0, 1.0) * 100.0;
+        let percent = estimate.round() as u8;
+
+        if let Some(previous) = reading {
+            previous.voltage = voltage;
+            // Apply hysteresis before rounding so noise at a boundary does not
+            // alternate between adjacent values. Let the endpoints reach 0 and 100.
+            if previous.percent != percent
+                && now - previous.shown_at >= Duration::from_secs(2)
+                && (percent == 0
+                    || percent == 100
+                    || (estimate - f64::from(previous.percent)).abs() >= 1.5)
+            {
+                previous.percent = percent;
+                previous.shown_at = now;
+            }
+        } else {
+            *reading = Some(Self {
+                voltage,
+                percent,
+                shown_at: now,
+            });
+        }
+    }
+}
+
 impl<'a> App<'a> {
-    pub async fn new(i2c: I2c<'a, Async, Master>, btn_ok: Peri<'a, impl Pin>) -> Self {
-        let mut display = Ssd1306Async::new(
+    pub fn new(i2c: I2c<'a, Async, Master>, btn_ok: Peri<'a, impl Pin>) -> Self {
+        let display = Ssd1306Async::new(
             I2CDisplayInterface::new(i2c),
             DisplaySize128x64,
             DisplayRotation::Rotate0,
         )
         .into_buffered_graphics_mode();
-        display.init().await.unwrap();
-
         Self {
-            battery_voltage: 0.0,
-            battery_level: BatteryLevel::Full,
+            battery_reading: None,
             current_view: View::main_menu(),
             display,
             btn_ok: Button::new(btn_ok),
+        }
+    }
+
+    pub async fn set_awake(&mut self, awake: bool) {
+        if awake {
+            self.btn_ok.discard_pending_press();
+            self.battery_reading = None;
+            self.current_view = View::main_menu();
+            self.display.init().await.unwrap();
+        } else if self.display.set_display_on(false).await.is_err() {
+            // Charging can also be used with the display disconnected.
+            defmt::warn!("Could not turn off OLED for charging");
         }
     }
 
@@ -107,13 +158,13 @@ impl<'a> App<'a> {
             .unwrap_or("meow :3");
         TextBox::with_textbox_style(
             title,
-            Rectangle::new(Point::new(0, 0), Size::new(128, 0)),
+            Rectangle::new(Point::new(0, 0), Size::new(104, 0)),
             character_style,
             textbox_style,
         )
         .draw(&mut self.display)
         .unwrap();
-        self.draw_battery_icon();
+        self.draw_battery_status();
         self.display.flush().await.unwrap();
     }
 
@@ -190,72 +241,37 @@ impl<'a> App<'a> {
 
     async fn self_test(&mut self) {
         OutputHandler::self_test().await;
-        self.current_view = View::SelfTestResults(OutputHandler::self_test_results().await);
+        self.current_view = match OutputHandler::self_test_results().await {
+            Some(results) => View::SelfTestResults(results),
+            None => View::main_menu(),
+        };
     }
 
-    fn draw_battery_icon(&mut self) {
-        let point = Point::new(104, 0);
-        if let Some(new_value) = OutputHandler::battery_voltage() {
-            // Moving average to better deal with noise
-            if self.battery_voltage <= 0.1 {
-                self.battery_voltage = new_value;
-            } else {
-                self.battery_voltage = self.battery_voltage * 0.8 + new_value * 0.2;
-            }
-
-            // Hysteresis to prevent values flicking back and forth
-            // Maybe a battery % or just straight up voltage would be better? idk
-            self.battery_level = match self.battery_level {
-                BatteryLevel::Full => {
-                    if self.battery_voltage < 3.75 {
-                        BatteryLevel::Half
-                    } else {
-                        BatteryLevel::Full
-                    }
-                }
-                BatteryLevel::Half => {
-                    if self.battery_voltage > 3.85 {
-                        BatteryLevel::Full
-                    } else if self.battery_voltage < 3.55 {
-                        BatteryLevel::Empty
-                    } else {
-                        BatteryLevel::Half
-                    }
-                }
-                BatteryLevel::Empty => {
-                    if self.battery_voltage > 3.65 {
-                        BatteryLevel::Half
-                    } else {
-                        BatteryLevel::Empty
-                    }
-                }
-            };
+    fn draw_battery_status(&mut self) {
+        if let Some(sample) = OutputHandler::battery_voltage() {
+            BatteryReading::update(&mut self.battery_reading, sample, Instant::now());
         }
 
+        let mut label = ArrayString::<4>::new();
         if self.usb_connected() {
-            Image::new(&size18px::BatteryCharging::new(BinaryColor::On), point)
-                .draw(&mut self.display)
-                .unwrap();
+            label.push_str("CRG");
+        } else if let Some(reading) = &self.battery_reading {
+            write!(&mut label, "{}%", reading.percent).unwrap();
         } else {
-            match self.battery_level {
-                BatteryLevel::Full => {
-                    Image::new(&size18px::BatteryFull::new(BinaryColor::On), point)
-                        .draw(&mut self.display)
-                        .unwrap()
-                }
-                BatteryLevel::Half => Image::new(&size18px::Battery50::new(BinaryColor::On), point)
-                    .draw(&mut self.display)
-                    .unwrap(),
-
-                // Display warning to tell user to charge the battery
-                // It's still safe to use but it won't be able to output the same as a charged battery
-                BatteryLevel::Empty => {
-                    Image::new(&size18px::BatteryWarning::new(BinaryColor::On), point)
-                        .draw(&mut self.display)
-                        .unwrap()
-                }
-            }
+            label.push_str("--%");
         }
+
+        Text::with_text_style(
+            &label,
+            Point::new(127, 1),
+            MonoTextStyle::new(&FONT_6X10, BinaryColor::On),
+            TextStyleBuilder::new()
+                .alignment(Alignment::Right)
+                .baseline(Baseline::Top)
+                .build(),
+        )
+        .draw(&mut self.display)
+        .unwrap();
     }
 
     fn usb_connected(&self) -> bool {

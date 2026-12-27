@@ -22,12 +22,13 @@ use crate::{
     current_dac::{CurrentDac, MAX_CURRENT_MA},
     gui::self_test_results::{SelfTestResults, SweepPoint},
     meter::Meter,
-    safety::USB_CONNECTED,
+    safety::{CHARGE_ONLY, USB_CONNECTED, update_charge_only},
 };
 
 static OUTPUT_COMMAND_CHANNEL: Channel<CriticalSectionRawMutex, OutputCommand, 1> = Channel::new();
 static ABORT_REQUESTED: AtomicBool = AtomicBool::new(false);
-static SELF_TEST_RESULT_CHANNEL: Signal<CriticalSectionRawMutex, SelfTestResults> = Signal::new();
+static SELF_TEST_RESULT_CHANNEL: Signal<CriticalSectionRawMutex, Option<SelfTestResults>> =
+    Signal::new();
 static BATTERY_VOLTAGE_CHANNEL: Signal<CriticalSectionRawMutex, f64> = Signal::new();
 static RUN_STATUS_CHANNEL: Signal<CriticalSectionRawMutex, RunStatus> = Signal::new();
 static RUN_ABORTED_CHANNEL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -102,10 +103,14 @@ impl<'a> OutputHandler<'a> {
                 .with_timeout(Duration::from_millis(100))
                 .await
             {
-                Ok(OutputCommand::SelfTest) => self.self_test_inner().await,
+                Ok(OutputCommand::SelfTest) => {
+                    let results = self.self_test_inner().await;
+                    self.shutdown();
+                    SELF_TEST_RESULT_CHANNEL.signal(results);
+                }
                 Ok(OutputCommand::Run(params)) => self.run_inner(params).await,
                 Err(TimeoutError) => {
-                    BATTERY_VOLTAGE_CHANNEL.signal(self.meter.battery_voltage());
+                    self.sample_power();
                 }
             }
             self.watchdog.pet();
@@ -119,16 +124,30 @@ impl<'a> OutputHandler<'a> {
     }
 
     fn inhibited(&self) -> bool {
-        USB_CONNECTED.load(Ordering::Relaxed)
+        USB_CONNECTED.load(Ordering::Relaxed) || CHARGE_ONLY.load(Ordering::Relaxed)
     }
 
-    async fn self_test_inner(&mut self) {
+    fn sample_power(&mut self) -> bool {
+        let voltage = self.meter.battery_voltage();
+        BATTERY_VOLTAGE_CHANNEL.signal(voltage);
+        update_charge_only(USB_CONNECTED.load(Ordering::Relaxed), voltage)
+    }
+
+    async fn self_test_inner(&mut self) -> Option<SelfTestResults> {
+        if self.sample_power() {
+            return None;
+        }
         let mut sweep = [SweepPoint::empty(); 32];
 
         self.current_dac.disable();
         self.charge_pump.enable();
         self.watchdog.pet();
-        Timer::after_millis(1000).await;
+        for _ in 0..20 {
+            Timer::after_millis(50).await;
+            if self.sample_power() {
+                return None;
+            }
+        }
         self.watchdog.pet();
         let voltage = self.meter.charge_pump_voltage();
 
@@ -138,6 +157,9 @@ impl<'a> OutputHandler<'a> {
             let requested = MAX_CURRENT_MA * i as f64 / 31.0;
             self.current_dac.set_ma(requested);
             Timer::after_millis(50).await;
+            if self.sample_power() {
+                return None;
+            }
             let measured = self.meter.measure_current_ma();
             let delta_v = self.meter.delta_voltage();
             let resistance = if measured > 0.01 {
@@ -158,8 +180,7 @@ impl<'a> OutputHandler<'a> {
             *sample = SweepPoint::new(requested, measured);
         }
 
-        self.shutdown();
-        SELF_TEST_RESULT_CHANNEL.signal(SelfTestResults::new(voltage, sweep));
+        Some(SelfTestResults::new(voltage, sweep))
     }
 
     async fn run_inner(&mut self, params: RunParams) {
@@ -301,7 +322,7 @@ impl<'a> OutputHandler<'a> {
     pub fn run_aborted() -> bool {
         RUN_ABORTED_CHANNEL.try_take().is_some()
     }
-    pub async fn self_test_results() -> SelfTestResults {
+    pub async fn self_test_results() -> Option<SelfTestResults> {
         SELF_TEST_RESULT_CHANNEL.wait().await
     }
 }

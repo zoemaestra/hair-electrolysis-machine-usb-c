@@ -22,7 +22,6 @@ portable-atomic = { version = "1.15", features = ["critical-section"] }
 arrayvec = { version = "0.7.6", default-features = false }
 embedded-graphics = "0.8.2"
 embedded-text = "0.7.3"
-embedded-icon = { version = "0.0.1", features = ["18px", "iconoir"] }
 ssd1306 = { version = "0.10.0", features = ["async"] }
 num-traits = { version = "0.2.19", default-features = false }
 micromath = "2.1.0"

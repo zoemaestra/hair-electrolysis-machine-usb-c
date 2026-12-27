@@ -23,6 +23,13 @@ impl<'a> Button<'a> {
         }
     }
 
+    pub fn discard_pending_press(&mut self) {
+        let high = self.input.is_high();
+        self.stable_high = high;
+        self.candidate_high = high;
+        self.changed_at = Instant::now();
+    }
+
     pub fn clicked(&mut self) -> bool {
         let high = self.input.is_high();
         if high != self.candidate_high {
